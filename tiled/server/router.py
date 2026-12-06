@@ -2129,14 +2129,17 @@ def get_router(
             settings=settings,
         )
 
-        if request.app.state.access_policy is not None and hasattr(
-            request.app.state.access_policy, "init_node"
-        ):
+        policy = request.app.state.access_policy
+        if policy is not None and hasattr(policy, "init_node"):
+            if hasattr(policy, "init_child_node"):
+                init_node = partial(
+                    policy.init_child_node, entry, key, body.data_sources
+                )
+            else:
+                # a policy that does not subclass AccessPolicy
+                init_node = policy.init_node
             try:
-                (
-                    access_tags_modified,
-                    access_tags,
-                ) = await request.app.state.access_policy.init_node(
+                access_tags_modified, access_tags = await init_node(
                     principal, authn_access_tags, authn_scopes, access_tags=access_tags
                 )
                 access_tags = ApprovedAccessTags(access_tags)
@@ -2233,6 +2236,17 @@ def get_router(
                     "go together; either all or none must be specified."
                 ),
             )
+        policy = request.app.state.access_policy
+        if policy is not None and hasattr(policy, "modify_data_source"):
+            try:
+                await policy.modify_data_source(
+                    entry, body.data_source, principal, authn_access_tags, authn_scopes
+                )
+            except ValueError as e:
+                raise HTTPException(
+                    status_code=HTTP_403_FORBIDDEN,
+                    detail=f"Access policy rejects the data source.\n{e}",
+                )
         await entry.put_data_source(data_source=body.data_source, patch=patch)
 
     @router.delete("/metadata/{path:path}")

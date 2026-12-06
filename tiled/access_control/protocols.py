@@ -2,7 +2,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable
 
 from ..adapters.protocols import BaseAdapter
-from ..server.schemas import Principal
+from ..server.schemas import DataSource, Principal
 from ..type_aliases import AccessTags, Filters, Scopes
 
 # Prefixes of principal tags ('user:<id>', 'service:<uuid>'), which mark
@@ -40,6 +40,40 @@ class AccessPolicy(ABC):
         access_tags: AccessTags | None = None,
     ) -> tuple[bool, AccessTags]:
         pass
+
+    async def init_child_node(
+        self,
+        parent: BaseAdapter,
+        key: str,
+        data_sources: list[DataSource],
+        principal: Principal,
+        authn_access_tags: AccessTags | None,
+        authn_scopes: Scopes,
+        access_tags: AccessTags | None = None,
+    ) -> tuple[bool, AccessTags]:
+        """
+        Like init_node, told where the node is being created and what it holds.
+
+        The server calls this one. Override it if the decision depends on the
+        node's place in the tree or on the location of the data it registers.
+        Raise ValueError to refuse.
+        """
+        return await self.init_node(
+            principal, authn_access_tags, authn_scopes, access_tags=access_tags
+        )
+
+    async def modify_data_source(
+        self,
+        node: BaseAdapter,
+        data_source: DataSource,
+        principal: Principal,
+        authn_access_tags: AccessTags | None,
+        authn_scopes: Scopes,
+    ) -> None:
+        """
+        Check an update to a data source registered on a node, which may add
+        assets to it. Raise ValueError to refuse.
+        """
 
     async def modify_node(
         self,

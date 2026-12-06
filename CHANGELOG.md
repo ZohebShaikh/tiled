@@ -3,6 +3,15 @@ Write the date in place of the "Unreleased" in the case a new version is release
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- An access policy can decide on where a node is created and what data it
+  registers, by overriding `AccessPolicy.init_child_node`, and on updates to a
+  registered data source, by overriding `AccessPolicy.modify_data_source`.
+  Policies that only implement `init_node` work as before.
+
 ## 2026-11-25
 
 ### Security
