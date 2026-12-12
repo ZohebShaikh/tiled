@@ -21,7 +21,7 @@ from tiled.queries import Key
 from tiled.server.app import build_app_from_config
 from tiled.server.connection_pool import close_database_connection_pool
 from tiled.server.settings import DatabaseSettings
-from tiled.utils import ensure_specified_sql_driver
+from tiled.utils import ensure_specified_sql_driver, patch_mimetypes
 
 from .conftest import TILED_TEST_POSTGRESQL_URI, TOY_SECRET_KEY
 from .utils import enter_username_password, fail_with_status_code, temp_postgres
@@ -1341,6 +1341,58 @@ def test_update_node_access_control(access_control_test_context_factory, catalog
         # in insufficent scopes for the user
         with fail_with_status_code(HTTP_403_FORBIDDEN):
             sue_client[top][data].replace_metadata(access_tags=["chemists_tag"])
+
+
+def test_merge_patch_without_access_tags_keeps_tags(
+    access_control_test_context_factory,
+):
+    """
+    A merge-patch PATCH that omits access_tags must leave the node's tags alone.
+
+    Omitting a field means "no change" (see PatchMetadataRequest). Previously the
+    server merged the current tags with [] and so asked the access policy to
+    clear every tag on a metadata-only edit.
+    """
+    admin_client = access_control_test_context_factory("admin", "admin")
+    alice_client = access_control_test_context_factory("alice", "alice")
+
+    top = "qux"
+    data = "data_merge_patch"
+    admin_client[top].write_array(arr, key=data, access_tags=["alice_tag"])
+    node = alice_client[top][data]
+
+    response = node.context.http_client.patch(
+        node.item["links"]["self"],
+        headers={"Content-Type": "application/json"},
+        content=json.dumps(
+            {
+                "content-type": patch_mimetypes.MERGE_PATCH,
+                "metadata": {"color": "blue"},
+                "specs": None,
+            }
+        ),
+    )
+    assert response.status_code == 200, response.text
+    assert "access_tags" not in response.json()
+
+    refreshed = alice_client[top][data]
+    assert refreshed.metadata["color"] == "blue"
+    assert set(refreshed.access_tags) == {"alice_tag"}
+
+    # An explicit merge patch of access_tags still replaces them.
+    response = node.context.http_client.patch(
+        node.item["links"]["self"],
+        headers={"Content-Type": "application/json"},
+        content=json.dumps(
+            {
+                "content-type": patch_mimetypes.MERGE_PATCH,
+                "specs": None,
+                "access_tags": ["alice_tag", "biologists_tag"],
+            }
+        ),
+    )
+    assert response.status_code == 200, response.text
+    assert set(alice_client[top][data].access_tags) == {"alice_tag", "biologists_tag"}
 
 
 def test_empty_tags_node_access_control(

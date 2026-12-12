@@ -2623,11 +2623,15 @@ def get_router(
             current_specs = entry.specs or []
             target_specs = current_specs if body.specs is None else body.specs
             specs = apply_merge_patch(current_specs, target_specs)
+            # body.access_tags = None means "no modifications", like specs.
+            # Merging a list with [] yields [], so it must not stand in for None.
             # sorted() makes a mutable copy, protecting the in-memory node
             # from in-place modification by json_merge_patch so that the
             # access policy can compare the node against the proposed tags.
+            current_access_tags = sorted(entry.access_tags)
             access_tags = apply_merge_patch(
-                sorted(entry.access_tags), (body.access_tags or [])
+                current_access_tags,
+                current_access_tags if body.access_tags is None else body.access_tags,
             )
         else:
             raise HTTPException(
