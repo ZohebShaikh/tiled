@@ -12,7 +12,7 @@ from starlette.types import Scope
 from ..access_control.access_policies import NO_ACCESS
 from ..access_control.protocols import AccessPolicy
 from ..adapters.mapping import MapAdapter
-from ..queries import AccessTagsFilter
+from ..queries import AccessGrantsFilter, AccessTagsFilter
 from ..server.schemas import Principal
 from ..type_aliases import AccessTags, Scopes
 
@@ -210,5 +210,12 @@ async def filter_for_access(
                         entry, "resolve_access_tag_ids"
                     ):
                         query.tag_ids = await entry.resolve_access_tag_ids(query.tags)
+                    elif isinstance(query, AccessGrantsFilter) and hasattr(
+                        entry, "resolve_access_principal_id"
+                    ):
+                        query.principal_id = await entry.resolve_access_principal_id(
+                            query.principal
+                        )
+                        query.resolved = True
                     entry = entry.search(query)
     return entry

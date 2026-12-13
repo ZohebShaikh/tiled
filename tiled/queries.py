@@ -640,6 +640,54 @@ class AccessTagsFilter:
         return cls(tags=json.loads(tags))
 
 
+@dataclass
+class AccessGrantsFilter:
+    """
+    Match nodes on which a principal holds every one of the given scopes,
+    according to the 'access_grants' table, plus (by default) nodes carrying
+    a public tag.
+
+    This is the server-side counterpart of AccessTagsFilter for policies whose
+    grants live in the catalog database. Rather than listing every tag the
+    principal may see -- which, for a principal granted thousands of tags,
+    makes a very large IN list on every request -- the visibility test joins
+    the node's tags against the principal's grants in SQL.
+
+    Each scope is tested on its own: a node matches if, for each scope, at
+    least one of its tags grants the principal that scope.
+
+    It is not registered as a client query: it names a principal, so only an
+    access policy should construct it.
+
+    Parameters
+    ----------
+    principal : str
+        The name of the principal in the 'access_tags_principals' table.
+    scopes : List[str]
+        e.g. ["read:metadata"]
+    include_public : bool, optional
+        Also match nodes carrying a tag with is_public set. Default True.
+    """
+
+    principal: str
+    scopes: list[str]
+    include_public: bool = True
+    # Server-internal: the principal's 'access_tags_principals.id', resolved
+    # in the async layer (see 'tiled.server.utils.filter_for_access') so the
+    # query filters on an integer literal rather than joining by name. None
+    # until resolved; resolve_principal() leaves it None for an unknown name,
+    # which then matches public nodes only.
+    principal_id: int | None = field(
+        default=None, compare=False, metadata={"internal": True}
+    )
+    resolved: bool = field(default=False, compare=False, metadata={"internal": True})
+
+    def __post_init__(self):
+        if isinstance(self.scopes, str):
+            raise TypeError("scopes must be a list not a str")
+        self.scopes = sorted(set(self.scopes))
+
+
 @register(name="structure_family")
 @dataclass(init=False)
 class StructureFamilyQuery:

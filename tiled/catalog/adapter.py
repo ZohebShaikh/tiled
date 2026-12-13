@@ -58,6 +58,7 @@ from starlette.status import (
 )
 
 from tiled.queries import (
+    AccessGrantsFilter,
     AccessTagsFilter,
     Comparison,
     Contains,
@@ -139,6 +140,7 @@ from .core import (
     initialize_catalog_database,
     initialize_database,
     register_tag_rows,
+    resolve_access_principal_id,
     resolve_access_tag_ids,
 )
 from .explain import ExplainAsyncSession
@@ -679,6 +681,15 @@ class CatalogNodeAdapter:
         """
         async with self.context.session() as db:
             return await resolve_access_tag_ids(db, names)
+
+    async def resolve_access_principal_id(self, name):
+        """Resolve a principal name to its 'access_tags_principals.id', or None.
+
+        Used to build AccessGrantsFilter conditions on an integer literal
+        instead of joining 'access_tags_principals' by name.
+        """
+        async with self.context.session() as db:
+            return await resolve_access_principal_id(db, name)
 
     async def exact_len(self):
         "Get the exact number of child (or, in deep mode, descendant) nodes."
@@ -3044,12 +3055,73 @@ def specs(query, tree):
     return tree.new_variation(conditions=tree.conditions + conditions)
 
 
+def _access_grants_predicate(query, node, parent):
+    """Condition: `node`, a child of `parent`, carries tags granting the query's
+    principal each of its scopes (or, if include_public, a public tag).
+
+    Same shape as the tag-list predicate below -- one correlated EXISTS per
+    scope on node_access_tags_association, restricted to `parent` so the
+    (parent_id, tag_id, node_id) index serves it -- with the tag list replaced
+    by a join on access_grants for the principal.
+    """
+    assoc = orm.NodeAccessTagAssociation
+
+    def node_tags():
+        return (
+            select(assoc.node_id)
+            .where(assoc.node_id == node.id)
+            .where(assoc.parent_id == parent)
+        )
+
+    conditions = []
+    if query.principal_id is not None:
+        granted = [
+            node_tags()
+            .join(orm.AccessGrant, orm.AccessGrant.tag_id == assoc.tag_id)
+            .where(orm.AccessGrant.principal_id == query.principal_id)
+            .where(orm.AccessGrant.scope == scope)
+            .exists()
+            for scope in query.scopes
+        ]
+        if granted:
+            conditions.append(and_(*granted))
+    elif not query.resolved:
+        # Not resolved to an id (e.g. a direct caller of search()): join on
+        # the principal's name instead.
+        granted = [
+            node_tags()
+            .join(orm.AccessGrant, orm.AccessGrant.tag_id == assoc.tag_id)
+            .join(
+                orm.AccessTagsPrincipal,
+                orm.AccessTagsPrincipal.id == orm.AccessGrant.principal_id,
+            )
+            .where(orm.AccessTagsPrincipal.name == query.principal)
+            .where(orm.AccessGrant.scope == scope)
+            .exists()
+            for scope in query.scopes
+        ]
+        if granted:
+            conditions.append(and_(*granted))
+    if query.include_public:
+        conditions.append(
+            node_tags()
+            .join(orm.AccessTag, orm.AccessTag.id == assoc.tag_id)
+            .where(orm.AccessTag.is_public)
+            .exists()
+        )
+    if not conditions:
+        return false()
+    return or_(*conditions)
+
+
 def _access_tags_predicate(query, node, parent, dialect_name):
     """Condition: `node` carries one of the query's tags, as a child of `parent`.
 
     `parent` is a literal id (`/search`: all candidates share one parent) or
     `node.parent` (deep search: candidates sit at any depth).
     """
+    if isinstance(query, AccessGrantsFilter):
+        return _access_grants_predicate(query, node, parent)
     if not query.tags:
         # Results cannot possibly match an empty list,
         # so put a False condition in the list ensuring that
@@ -3240,6 +3312,7 @@ CatalogNodeAdapter.register_query(KeyLike, key_like)
 CatalogNodeAdapter.register_query(StructureFamilyQuery, structure_family)
 CatalogNodeAdapter.register_query(SpecsQuery, specs)
 CatalogNodeAdapter.register_query(AccessTagsFilter, access_tags_filter)
+CatalogNodeAdapter.register_query(AccessGrantsFilter, access_tags_filter)
 CatalogNodeAdapter.register_query(FullText, full_text)
 CatalogNodeAdapter.register_query(Like, like)
 

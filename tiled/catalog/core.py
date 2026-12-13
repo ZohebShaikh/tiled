@@ -183,6 +183,16 @@ async def resolve_access_tag_ids(connection, names):
     return list(result.scalars().all())
 
 
+async def resolve_access_principal_id(connection, name):
+    """Resolve a principal name to its 'access_tags_principals' id, or None."""
+    from . import orm
+
+    result = await connection.execute(
+        select(orm.AccessTagsPrincipal.id).where(orm.AccessTagsPrincipal.name == name)
+    )
+    return result.scalar_one_or_none()
+
+
 async def check_catalog_database(engine: AsyncEngine):
     """
     Check that the catalog database at `engine` is usable by this server.

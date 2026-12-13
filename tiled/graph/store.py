@@ -31,9 +31,19 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ..access_control.protocols import normalize_access_tags
-from ..catalog.core import register_tag_rows, resolve_access_tag_ids
-from ..catalog.orm import AccessTag, Node, NodeAccessTagAssociation
-from ..queries import AccessTagsFilter
+from ..catalog.core import (
+    register_tag_rows,
+    resolve_access_principal_id,
+    resolve_access_tag_ids,
+)
+from ..catalog.orm import (
+    AccessGrant,
+    AccessTag,
+    AccessTagsPrincipal,
+    Node,
+    NodeAccessTagAssociation,
+)
+from ..queries import AccessGrantsFilter, AccessTagsFilter
 from ..server.connection_pool import get_database_engine
 from ..server.settings import DatabaseSettings
 from .orm import entities as _entities
@@ -48,6 +58,8 @@ UNSET = object()
 # resolve/read access tags (shared with catalog nodes).
 _nodes = Node.__table__
 _access_tags = AccessTag.__table__
+_access_grants = AccessGrant.__table__
+_principals = AccessTagsPrincipal.__table__
 _node_access_tags = NodeAccessTagAssociation.__table__
 
 # ---------------------------------------------------------------------------
@@ -108,7 +120,70 @@ def _access_tags_match_condition(
     return statement.exists()
 
 
-def _link_access_condition(query: AccessTagsFilter):
+def _access_grants_match_condition(
+    assoc_table, assoc_id_column, owner_column, query: AccessGrantsFilter
+):
+    """
+    Rows whose tags grant the query's principal each of its scopes, or (if
+    include_public) that carry a public tag. See AccessGrantsFilter.
+    """
+
+    def owner_tags():
+        return (
+            select(assoc_id_column)
+            .select_from(assoc_table)
+            .where(assoc_id_column == owner_column)
+        )
+
+    conditions = []
+    if query.principal_id is not None or not query.resolved:
+        granted = []
+        for scope in query.scopes:
+            statement = owner_tags().join(
+                _access_grants, _access_grants.c.tag_id == assoc_table.c.tag_id
+            )
+            if query.principal_id is not None:
+                statement = statement.where(
+                    _access_grants.c.principal_id == query.principal_id
+                )
+            else:
+                statement = statement.join(
+                    _principals, _principals.c.id == _access_grants.c.principal_id
+                ).where(_principals.c.name == query.principal)
+            granted.append(statement.where(_access_grants.c.scope == scope).exists())
+        if granted:
+            conditions.append(and_(*granted))
+    if query.include_public:
+        conditions.append(
+            owner_tags()
+            .join(_access_tags, _access_tags.c.id == assoc_table.c.tag_id)
+            .where(_access_tags.c.is_public)
+            .exists()
+        )
+    if not conditions:
+        return false()
+    return or_(*conditions)
+
+
+def _match_condition(assoc_table, assoc_id_column, owner_column, query):
+    "Dispatch on the type of access filter."
+    if isinstance(query, AccessGrantsFilter):
+        return _access_grants_match_condition(
+            assoc_table, assoc_id_column, owner_column, query
+        )
+    if not query.tags or query.tag_ids == []:
+        # Nothing can match an empty tag list.
+        return false()
+    return _access_tags_match_condition(
+        assoc_table, assoc_id_column, owner_column, query.tags, query.tag_ids
+    )
+
+
+def _link_access_condition(query: AccessTagsFilter | AccessGrantsFilter):
+    if isinstance(query, AccessGrantsFilter):
+        return _match_condition(
+            _link_access_tags, _link_access_tags.c.link_id, _links.c.id, query
+        )
     if not query.tags or query.tag_ids == []:
         # Nothing can match an empty tag list.
         return false()
@@ -121,11 +196,32 @@ def _link_access_condition(query: AccessTagsFilter):
     )
 
 
-def _entity_access_condition(query: AccessTagsFilter):
+def _entity_access_condition(query: AccessTagsFilter | AccessGrantsFilter):
     """
     An entity matches if it carries one of the given tags itself, or, when it
     is node-backed (node_id set), if the referenced catalog node does.
     """
+    if isinstance(query, AccessGrantsFilter):
+        return or_(
+            and_(
+                _entities.c.node_id.is_(None),
+                _match_condition(
+                    _entity_access_tags,
+                    _entity_access_tags.c.entity_id,
+                    _entities.c.id,
+                    query,
+                ),
+            ),
+            and_(
+                _entities.c.node_id.isnot(None),
+                _match_condition(
+                    _node_access_tags,
+                    _node_access_tags.c.node_id,
+                    _entities.c.node_id,
+                    query,
+                ),
+            ),
+        )
     if not query.tags or query.tag_ids == []:
         return false()
     return or_(
@@ -216,6 +312,11 @@ class GraphSQLAlchemyStore:
         """Resolve access-tag names to IDs for access-filter query literals."""
         async with self._engine.connect() as conn:
             return await resolve_access_tag_ids(conn, names)
+
+    async def resolve_access_principal_id_for_read(self, name):
+        """Resolve a principal name to its ID for access-filter query literals."""
+        async with self._engine.connect() as conn:
+            return await resolve_access_principal_id(conn, name)
 
     @staticmethod
     def _to_entity(row, access_tags: frozenset[str] | None) -> EntityRecord:

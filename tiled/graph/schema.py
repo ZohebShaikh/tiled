@@ -41,7 +41,7 @@ from strawberry.types.unset import UNSET, UnsetType
 
 from tiled.access_control.access_policies import NO_ACCESS
 from tiled.access_control.protocols import ApprovedAccessTags, normalize_access_tags
-from tiled.queries import AccessTagsFilter
+from tiled.queries import AccessGrantsFilter, AccessTagsFilter
 from tiled.type_aliases import AccessTags
 
 from .curie import compact_term, compact_value, expand_term, expand_value
@@ -146,7 +146,8 @@ def _assert_authn_scope(info: Info, scope: str) -> None:
 async def _policy_access_filters(info: Info, scope: str) -> object:
     """
     Return the access-policy filters for a listing query: either a list of
-    AccessTagsFilter (possibly empty, meaning no restriction) or the
+    AccessTagsFilter or AccessGrantsFilter (possibly empty, meaning no
+    restriction) or the
     NO_ACCESS sentinel. Callers pass the result straight to the store so
     filtering happens in SQL before LIMIT/OFFSET, rather than filtering a
     page of results after the fact (which would return fewer than `limit`
@@ -166,6 +167,12 @@ async def _policy_access_filters(info: Info, scope: str) -> object:
     if queries is NO_ACCESS:
         return NO_ACCESS
     for query in queries:
+        if isinstance(query, AccessGrantsFilter):
+            query.principal_id = await _store(
+                info
+            ).resolve_access_principal_id_for_read(query.principal)
+            query.resolved = True
+            continue
         if not isinstance(query, AccessTagsFilter):
             raise GraphQLError(
                 f"Unsupported access-policy filter in graph queries: {type(query).__name__}"
