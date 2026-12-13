@@ -1,3 +1,4 @@
+import inspect
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 
@@ -39,6 +40,12 @@ class AccessPolicy(ABC):
         authn_scopes: Scopes,
         access_tags: AccessTags | None = None,
     ) -> tuple[bool, AccessTags]:
+        """The access tags of a new node.
+
+        A policy whose init_node also takes a ``parent`` keyword argument is
+        given the node the new one is being created in, so it can check the
+        tags against where the node really goes.
+        """
         pass
 
     async def modify_node(
@@ -71,3 +78,15 @@ class AccessPolicy(ABC):
         scopes: Scopes,
     ) -> Filters:
         pass
+
+
+def parent_kwarg(policy, parent) -> dict:
+    """{"parent": parent} if the policy's init_node accepts it, else {}."""
+    try:
+        parameters = inspect.signature(policy.init_node).parameters
+    except (TypeError, ValueError):
+        return {}
+    accepts = "parent" in parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+    )
+    return {"parent": parent} if accepts else {}

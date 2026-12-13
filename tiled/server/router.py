@@ -55,7 +55,11 @@ from tiled.server.protocols import ExternalAuthenticator, InternalAuthenticator
 from tiled.server.schemas import Principal
 
 from .. import __version__
-from ..access_control.protocols import ApprovedAccessTags, normalize_access_tags
+from ..access_control.protocols import (
+    ApprovedAccessTags,
+    normalize_access_tags,
+    parent_kwarg,
+)
 from ..links import links_for_node
 from ..ndslice import NDBlock, NDSlice
 from ..serialization.awkward import zipped_buffer_names
@@ -2137,7 +2141,11 @@ def get_router(
                     access_tags_modified,
                     access_tags,
                 ) = await request.app.state.access_policy.init_node(
-                    principal, authn_access_tags, authn_scopes, access_tags=access_tags
+                    principal,
+                    authn_access_tags,
+                    authn_scopes,
+                    access_tags=access_tags,
+                    **parent_kwarg(request.app.state.access_policy, entry),
                 )
                 access_tags = ApprovedAccessTags(access_tags)
             except ValueError as e:
