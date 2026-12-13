@@ -189,6 +189,18 @@ def _upsert(engine):
     return sqlite_upsert
 
 
+# Rows (or values) per statement. Each statement's bound parameters must stay
+# under the driver's limit (asyncpg: 32767) however many tags, principals and
+# grants a site compiles; a multi-row VALUES or an IN list grows with them.
+_BATCH = 5000
+
+
+def _batches(items, size=_BATCH):
+    items = list(items)
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
 async def create_access_tags_tables(engine):
     "Create the access tag tables and their indexes, if they do not exist."
     async with engine.begin() as connection:
@@ -239,22 +251,20 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
             )
 
         # push item names and metadata, preserving ids of existing names
-        tags_statement = upsert(tags_table).values(
-            [
-                {"name": name, "is_public": is_public}
-                for name, is_public in all_tags.items()
-            ]
-        )
-        await connection.execute(
-            tags_statement.on_conflict_do_update(
-                index_elements=["name"],
-                set_={"is_public": tags_statement.excluded.is_public},
+        for batch in _batches(all_tags.items()):
+            tags_statement = upsert(tags_table).values(
+                [{"name": name, "is_public": is_public} for name, is_public in batch]
             )
-        )
-        if all_users:
+            await connection.execute(
+                tags_statement.on_conflict_do_update(
+                    index_elements=["name"],
+                    set_={"is_public": tags_statement.excluded.is_public},
+                )
+            )
+        for batch in _batches(all_users):
             await connection.execute(
                 upsert(users_table)
-                .values([{"name": name} for name in all_users])
+                .values([{"name": name} for name in batch])
                 .on_conflict_do_nothing(index_elements=["name"])
             )
 
@@ -270,10 +280,9 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
         stale_tags = {
             name: tag_id
             for tag_id, name in await connection.execute(
-                select(tags_table.c.id, tags_table.c.name).where(
-                    tags_table.c.name.not_in(list(all_tags))
-                )
+                select(tags_table.c.id, tags_table.c.name)
             )
+            if name not in all_tags
         }
         retained_tag_ids = set()
         if stale_tags:
@@ -287,15 +296,16 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
             for assignment_table in ASSIGNMENT_TABLES:
                 if assignment_table.name not in existing_table_names:
                     continue
-                retained_tag_ids.update(
-                    (
-                        await connection.execute(
-                            select(assignment_table.c.tag_id)
-                            .distinct()
-                            .where(assignment_table.c.tag_id.in_(stale_tag_ids))
-                        )
-                    ).scalars()
-                )
+                for batch in _batches(stale_tag_ids):
+                    retained_tag_ids.update(
+                        (
+                            await connection.execute(
+                                select(assignment_table.c.tag_id)
+                                .distinct()
+                                .where(assignment_table.c.tag_id.in_(batch))
+                            )
+                        ).scalars()
+                    )
         if retained_tag_ids:
             retained_tag_names = sorted(
                 name
@@ -308,23 +318,32 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
                 f"are retained with all grants revoked: {retained_tag_names}",
                 UserWarning,
             )
-            await connection.execute(
-                update(tags_table)
-                .where(tags_table.c.id.in_(list(retained_tag_ids)))
-                .values(is_public=False)
-            )
+            for batch in _batches(retained_tag_ids):
+                await connection.execute(
+                    update(tags_table)
+                    .where(tags_table.c.id.in_(batch))
+                    .values(is_public=False)
+                )
 
         # delete outdated items; deletes cascade to the association tables
         deleted_tag_ids = [
             tag_id for tag_id in stale_tags.values() if tag_id not in retained_tag_ids
         ]
-        if deleted_tag_ids:
+        for batch in _batches(deleted_tag_ids):
             await connection.execute(
-                delete(tags_table).where(tags_table.c.id.in_(deleted_tag_ids))
+                delete(tags_table).where(tags_table.c.id.in_(batch))
             )
-        await connection.execute(
-            delete(users_table).where(users_table.c.name.not_in(list(all_users)))
-        )
+        stale_user_ids = [
+            user_id
+            for user_id, name in await connection.execute(
+                select(users_table.c.id, users_table.c.name)
+            )
+            if name not in all_users
+        ]
+        for batch in _batches(stale_user_ids):
+            await connection.execute(
+                delete(users_table).where(users_table.c.id.in_(batch))
+            )
 
         # load db IDs for items into memory
         tags_to_id = {
@@ -370,41 +389,41 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
 
         # add updated relationships and delete outdated ones
         new_tags_users_scopes = tags_users_scopes - existing_tags_users_scopes
-        if new_tags_users_scopes:
+        for batch in _batches(new_tags_users_scopes):
             await connection.execute(
                 insert(access_grants_table),
                 [
                     {"tag_id": tag_id, "principal_id": user_id, "scope": scope}
-                    for tag_id, user_id, scope in new_tags_users_scopes
+                    for tag_id, user_id, scope in batch
                 ],
             )
         stale_tags_users_scopes = existing_tags_users_scopes - tags_users_scopes
-        if stale_tags_users_scopes:
+        for batch in _batches(stale_tags_users_scopes, _BATCH // 3):
             await connection.execute(
                 delete(access_grants_table).where(
                     tuple_(
                         access_grants_table.c.tag_id,
                         access_grants_table.c.principal_id,
                         access_grants_table.c.scope,
-                    ).in_(list(stale_tags_users_scopes))
+                    ).in_(batch)
                 )
             )
         new_tag_owners = tag_owners - existing_tag_owners
-        if new_tag_owners:
+        for batch in _batches(new_tag_owners):
             await connection.execute(
                 insert(tag_owners_table),
                 [
                     {"tag_id": tag_id, "principal_id": user_id}
-                    for tag_id, user_id in new_tag_owners
+                    for tag_id, user_id in batch
                 ],
             )
         stale_tag_owners = existing_tag_owners - tag_owners
-        if stale_tag_owners:
+        for batch in _batches(stale_tag_owners, _BATCH // 2):
             await connection.execute(
                 delete(tag_owners_table).where(
                     tuple_(
                         tag_owners_table.c.tag_id, tag_owners_table.c.principal_id
-                    ).in_(list(stale_tag_owners))
+                    ).in_(batch)
                 )
             )
 
